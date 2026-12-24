@@ -12,6 +12,11 @@ from core.risk_metrics import (
     parametric_var,
     sharpe_ratio,
 )
+from ui.charts import (
+    build_correlation_heatmap,
+    build_drawdown_chart,
+    build_equity_chart,
+)
 
 st.set_page_config(
     page_title="quant-risk-engine",
@@ -32,6 +37,26 @@ with st.sidebar:
         help="Enter Yahoo Finance tickers separated by commas",
     )
     tickers = [t.strip().upper() for t in tickers_raw.split(",") if t.strip()]
+
+    weighting_mode = st.radio(
+        "Weighting Mode",
+        options=["Equal Weight", "Custom Weights"],
+        index=0,
+    )
+
+    raw_weights: dict[str, float] = {}
+    if weighting_mode == "Custom Weights" and tickers:
+        st.caption("Enter relative weights (auto-normalized to 100%)")
+        default_w = round(100.0 / len(tickers), 2)
+        for ticker in tickers:
+            raw_weights[ticker] = st.number_input(
+                f"{ticker} weight",
+                min_value=0.0,
+                max_value=100.0,
+                value=default_w,
+                step=5.0,
+                key=f"weight_{ticker}",
+            )
 
     lookback_days = st.slider(
         "Lookback Period (Trading Days)",
@@ -55,15 +80,6 @@ with st.sidebar:
 
     run_analysis = st.button("Run Risk Analysis", type="primary")
 
-# --- Active Configuration Summary ---
-st.markdown(
-    f"**Active Universe:** `{', '.join(tickers) if tickers else 'None'}` | "
-    f"**Window:** `{lookback_days}d` | "
-    f"**VaR ({var_method}):** `{int(var_confidence * 100)}%`"
-)
-
-st.divider()
-
 if not tickers:
     st.warning("Enter at least one valid ticker in the sidebar to run risk analysis.")
     st.stop()
@@ -86,8 +102,30 @@ if asset_returns.empty:
     st.error("Not enough overlapping return observations to compute risk metrics.")
     st.stop()
 
-# Equal-weight portfolio across available assets
-weights = np.repeat(1.0 / asset_returns.shape[1], asset_returns.shape[1])
+# Resolve portfolio weights aligned to available columns
+cols = list(asset_returns.columns)
+if weighting_mode == "Custom Weights":
+    vec = np.array([max(0.0, float(raw_weights.get(c, 0.0))) for c in cols], dtype=float)
+    total = vec.sum()
+    if total <= 0.0:
+        st.warning("Custom weights sum to 0 — falling back to equal weights.")
+        weights = np.repeat(1.0 / len(cols), len(cols))
+    else:
+        weights = vec / total
+else:
+    weights = np.repeat(1.0 / len(cols), len(cols))
+
+weights_summary = ", ".join(f"{c}: {w * 100:.1f}%" for c, w in zip(cols, weights))
+
+st.markdown(
+    f"**Active Universe:** `{', '.join(cols)}` | "
+    f"**Weights:** `{weights_summary}` | "
+    f"**Window:** `{lookback_days}d` | "
+    f"**VaR ({var_method}):** `{int(var_confidence * 100)}%`"
+)
+
+st.divider()
+
 port_returns = pd.Series(asset_returns.values @ weights, index=asset_returns.index, name="Portfolio")
 
 ann_ret = annualized_return(port_returns)
@@ -101,7 +139,7 @@ else:
     daily_var = parametric_var(port_returns, confidence=var_confidence)
 
 # --- KPI Strip ---
-st.subheader("Key Risk & Return Metrics (Equal-Weighted Portfolio)")
+st.subheader(f"Key Risk & Return Metrics ({weighting_mode})")
 kpi_cols = st.columns(5)
 kpi_cards = [
     ("Annualized Return", f"{ann_ret * 100:.2f}%", None),
@@ -117,27 +155,21 @@ for col, (label, value, delta) in zip(kpi_cols, kpi_cards):
 
 st.divider()
 
-# --- Charts ---
+# --- Interactive Plotly Charts ---
 st.subheader("Portfolio & Risk Diagnostics")
 chart_left, chart_right = st.columns(2)
 
-equity_curve = pd.DataFrame(
-    {
-        "Portfolio (Indexed = 100)": 100.0 * np.exp(port_returns.cumsum()),
-    }
-)
-
 with chart_left:
     st.markdown("#### Cumulative Equity Curve")
-    st.line_chart(equity_curve, height=300)
+    st.plotly_chart(build_equity_chart(port_returns), use_container_width=True)
 
 with chart_right:
     st.markdown("#### Underwater Drawdown (%)")
-    st.line_chart((dd_series * 100.0).to_frame(name="Drawdown (%)"), height=300)
+    st.plotly_chart(build_drawdown_chart(dd_series), use_container_width=True)
 
 st.markdown("#### Asset Return Correlation Matrix")
 if asset_returns.shape[1] > 1:
-    st.dataframe(asset_returns.corr().round(3), use_container_width=True)
+    st.plotly_chart(build_correlation_heatmap(asset_returns), use_container_width=True)
 else:
     st.info("Add two or more assets to inspect cross-asset correlation.")
 
