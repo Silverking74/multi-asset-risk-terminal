@@ -2,11 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 import yfinance as yf
-
-
-def fetch_price_data(
-    tickers: list[str],
-    lookback_days: int = 252,
+adays: int = 252,
 ) -> pd.DataFrame:
     """Fetch recent closing prices for one or more tickers using yfinance."""
     cleaned = [t.strip().upper() for t in tickers if t.strip()]
