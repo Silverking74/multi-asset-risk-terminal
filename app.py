@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from core.data_loader import fetch_price_data
+from core.data_loader import fetch_price_data, load_uploaded_price_csv
 from core.risk_metrics import (
     annualized_return,
     annualized_volatility,
@@ -31,12 +31,30 @@ st.caption("Multi-asset portfolio risk, drawdown, and VaR analytics dashboard")
 with st.sidebar:
     st.header("Portfolio Controls")
 
-    tickers_raw = st.text_input(
-        "Tickers (comma-separated)",
-        value="EURUSD=X, GC=F, SI=F, SPY",
-        help="Enter Yahoo Finance tickers separated by commas",
+    data_source = st.radio(
+        "Data Source",
+        options=["Yahoo Finance (yfinance)", "CSV / MT5 Upload"],
+        index=0,
     )
-    tickers = [t.strip().upper() for t in tickers_raw.split(",") if t.strip()]
+
+    tickers: list[str] = []
+    uploaded_file = None
+    upload_label = "MT5_ASSET"
+
+    if data_source == "Yahoo Finance (yfinance)":
+        tickers_raw = st.text_input(
+            "Tickers (comma-separated)",
+            value="EURUSD=X, GC=F, SI=F, SPY",
+            help="Enter Yahoo Finance tickers separated by commas",
+        )
+        tickers = [t.strip().upper() for t in tickers_raw.split(",") if t.strip()]
+    else:
+        uploaded_file = st.file_uploader(
+            "Upload CSV or MT5 export",
+            type=["csv", "txt"],
+            help="Supports wide price CSVs or MT5 OHLC/Close exports",
+        )
+        upload_label = st.text_input("Asset Label", value="XAGUSD").strip().upper() or "MT5_ASSET"
 
     weighting_mode = st.radio(
         "Weighting Mode",
@@ -45,17 +63,18 @@ with st.sidebar:
     )
 
     raw_weights: dict[str, float] = {}
-    if weighting_mode == "Custom Weights" and tickers:
+    weight_targets = tickers if data_source == "Yahoo Finance (yfinance)" else [upload_label]
+    if weighting_mode == "Custom Weights" and weight_targets:
         st.caption("Enter relative weights (auto-normalized to 100%)")
-        default_w = round(100.0 / len(tickers), 2)
-        for ticker in tickers:
-            raw_weights[ticker] = st.number_input(
-                f"{ticker} weight",
+        default_w = round(100.0 / len(weight_targets), 2)
+        for target in weight_targets:
+            raw_weights[target] = st.number_input(
+                f"{target} weight",
                 min_value=0.0,
                 max_value=100.0,
                 value=default_w,
                 step=5.0,
-                key=f"weight_{ticker}",
+                key=f"weight_{target}",
             )
 
     lookback_days = st.slider(
@@ -80,20 +99,30 @@ with st.sidebar:
 
     run_analysis = st.button("Run Risk Analysis", type="primary")
 
-if not tickers:
-    st.warning("Enter at least one valid ticker in the sidebar to run risk analysis.")
-    st.stop()
-
 
 @st.cache_data(ttl=900, show_spinner="Fetching market prices...")
 def load_prices_cached(symbol_tuple: tuple[str, ...], days: int) -> pd.DataFrame:
     return fetch_price_data(list(symbol_tuple), lookback_days=days)
 
 
-prices = load_prices_cached(tuple(tickers), lookback_days)
+# --- Load Price Data ---
+if data_source == "CSV / MT5 Upload":
+    if uploaded_file is None:
+        st.info("Upload a CSV or MT5 export in the sidebar to run risk analysis.")
+        st.stop()
+    prices = load_uploaded_price_csv(
+        uploaded_file.getvalue(),
+        series_name=upload_label,
+        lookback_days=lookback_days,
+    )
+else:
+    if not tickers:
+        st.warning("Enter at least one valid ticker in the sidebar to run risk analysis.")
+        st.stop()
+    prices = load_prices_cached(tuple(tickers), lookback_days)
 
 if prices.empty:
-    st.error("No price data returned. Check your ticker symbols or try a different lookback window.")
+    st.error("No price data returned. Check your ticker symbols, uploaded file format, or lookback window.")
     st.stop()
 
 asset_returns = compute_log_returns(prices).dropna(how="any")
@@ -102,7 +131,7 @@ if asset_returns.empty:
     st.error("Not enough overlapping return observations to compute risk metrics.")
     st.stop()
 
-# Resolve portfolio weights aligned to available columns
+# --- Resolve Portfolio Weights ---
 cols = list(asset_returns.columns)
 if weighting_mode == "Custom Weights":
     vec = np.array([max(0.0, float(raw_weights.get(c, 0.0))) for c in cols], dtype=float)
@@ -118,6 +147,7 @@ else:
 weights_summary = ", ".join(f"{c}: {w * 100:.1f}%" for c, w in zip(cols, weights))
 
 st.markdown(
+    f"**Source:** `{data_source}` | "
     f"**Active Universe:** `{', '.join(cols)}` | "
     f"**Weights:** `{weights_summary}` | "
     f"**Window:** `{lookback_days}d` | "
@@ -171,7 +201,7 @@ st.markdown("#### Asset Return Correlation Matrix")
 if asset_returns.shape[1] > 1:
     st.plotly_chart(build_correlation_heatmap(asset_returns), use_container_width=True)
 else:
-    st.info("Add two or more assets to inspect cross-asset correlation.")
+    st.info("Add two or more assets (or upload a multi-asset CSV) to inspect cross-asset correlation.")
 
 if run_analysis:
     st.toast("Risk metrics recalculated with latest data.")
