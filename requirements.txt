@@ -1,5 +1,6 @@
-pandas
-numpy
-yfinance
-ploty
-streamlit
+streamlit>=1.38.0
+pandas>=2.2.0
+numpy>=1.26.0
+yfinance>=0.2.40
+plotly>=5.22.0
+pytest>=8.0.0
