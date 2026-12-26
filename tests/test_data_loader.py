@@ -41,7 +41,6 @@ def test_load_uploaded_price_csv_wide_multi_asset():
 
     assert list(df.columns) == ["EURUSD=X", "GC=F", "SPY"]
     assert df.index.is_monotonic_increasing
-    # Forward-fill should bridge the missing GC=F value on 2026-01-03
     assert np.isclose(df.loc[pd.Timestamp("2026-01-03"), "GC=F"], 2630.0)
 
 
@@ -57,32 +56,22 @@ def test_load_uploaded_price_csv_lookback_truncation():
 
 
 def test_load_uploaded_price_csv_empty_and_malformed_inputs():
-    assert load_uploaded_price_csv(b"").empty if False else True
-    empty_df = load_uploaded_price_csv(b"Date,Close\n")
-    assert empty_df.empty
-
-    no_date_csv = b"OPEN,HIGH,LOW,CLOSE\n10,12,9,11\n"
-    assert load_uploaded_price_csv(no_date_csv).empty
-
-    garbage_csv = b"not_a_date,foo\nbad,bar\n"
-    assert load_uploaded_price_csv(garbage_csv).empty
+    assert load_uploaded_price_csv(b"Date,Close\n").empty
+    assert load_uploaded_price_csv(b"OPEN,HIGH,LOW,CLOSE\n10,12,9,11\n").empty
+    assert load_uploaded_price_csv(b"not_a_date,foo\nbad,bar\n").empty
 
 
 def test_custom_weight_normalization_and_fallbacks():
     cols = ["EURUSD=X", "GC=F", "SPY"]
 
-    # Standard unnormalized weights
     w = normalize_weights(cols, {"EURUSD=X": 20, "GC=F": 30, "SPY": 50})
     assert np.allclose(w, [0.2, 0.3, 0.5])
     assert np.isclose(w.sum(), 1.0)
 
-    # Negative weights clamped to 0
     w_neg = normalize_weights(cols, {"EURUSD=X": -15, "GC=F": 25, "SPY": 75})
     assert np.allclose(w_neg, [0.0, 0.25, 0.75])
 
-    # All-zero or missing weights fall back to equal weights
     w_zero = normalize_weights(cols, {"EURUSD=X": 0, "GC=F": 0, "SPY": 0})
     assert np.allclose(w_zero, [1 / 3, 1 / 3, 1 / 3])
 
-    w_empty = normalize_weights([], {})
-    assert len(w_empty) == 0
+    assert len(normalize_weights([], {})) == 0
