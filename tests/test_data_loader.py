@@ -5,12 +5,7 @@ from core.data_loader import load_uploaded_price_csv
 
 
 def normalize_weights(columns: list[str], raw_weights: dict[str, float]) -> np.ndarray:
-    """Mirror app.py weight resolution: clamp negatives, normalize to 1.0, fallback to equal."""
-    if not columns:
-        return np.array([], dtype=float)
-    vec = np.array([max(0.0, float(raw_weights.get(col, 0.0))) for col in columns], dtype=float)
-    total = vec.sum()
-    if total <= 0.0:
+    """Mirror app.py weight resola
         return np.repeat(1.0 / len(columns), len(columns))
     return vec / total
 
