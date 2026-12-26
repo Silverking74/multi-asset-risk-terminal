@@ -1,78 +1,133 @@
+from __future__ import annotations
 
+from io import BytesIO
 import numpy as np
 import pandas as pd
+import yfinance as yf
 
-from core.data_loader import load_uploaded_price_csv
+
+def fetch_price_data(
+    tickers: list[str],
+    lookback_days: int = 252,
+) -> pd.DataFrame:
+    """Fetch recent closing prices for one or more tickers using yfinance."""
+    cleaned = [t.strip().upper() for t in tickers if t.strip()]
+    if not cleaned:
+        return pd.DataFrame()
+
+    calendar_days = max(int(lookback_days * 1.6) + 15, 90)
+    raw = yf.download(
+        tickers=cleaned if len(cleaned) > 1 else cleaned[0],
+        period=f"{calendar_days}d",
+        auto_adjust=True,
+        progress=False,
+    )
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        level_zero = raw.columns.get_level_values(0)
+        key = "Close" if "Close" in level_zero else level_zero[0]
+        prices = raw.xs(key, axis=1, level=0).copy()
+    else:
+        col_name = "Close" if "Close" in raw.columns else raw.columns[0]
+        prices = raw[[col_name]].rename(columns={col_name: cleaned[0]})
+
+    if isinstance(prices, pd.Series):
+        prices = prices.to_frame(name=cleaned[0])
+
+    prices.index = pd.to_datetime(prices.index)
+    prices = prices.sort_index().dropna(how="all").ffill().dropna(how="all")
+
+    if len(prices) > lookback_days:
+        prices = prices.tail(lookback_days)
+
+    return prices
+
+
+def load_uploaded_price_csv(
+    file_bytes: bytes,
+    series_name: str = "UPLOADED",
+    lookback_days: int = 252,
+) -> pd.DataFrame:
+    """Parse a wide price CSV or MT5 export into a datetime-indexed price DataFrame."""
+    if not file_bytes or not file_bytes.strip():
+        return pd.DataFrame()
+
+    try:
+        df = pd.read_csv(BytesIO(file_bytes), sep=None, engine="python")
+    except Exception:
+        return pd.DataFrame()
+
+    if df.empty:
+        return pd.DataFrame()
+
+    raw_columns = [str(c).strip() for c in df.columns]
+    normalized_columns = [c.strip("<>").upper() for c in raw_columns]
+    df.columns = normalized_columns
+
+    date_col = next(
+        (c for c in ("DATE", "DATETIME", "TIME", "TIMESTAMP") if c in df.columns),
+        None,
+    )
+    if date_col is None:
+        return pd.DataFrame()
+
+    if "DATE" in df.columns and "TIME" in df.columns and date_col == "DATE":
+        dt_index = pd.to_datetime(
+            df["DATE"].astype(str).str.strip() + " " + df["TIME"].astype(str).str.strip(),
+            errors="coerce",
+        )
+    else:
+        dt_index = pd.to_datetime(df[date_col], errors="coerce")
+
+    df = df.assign(_dt=dt_index).dropna(subset=["_dt"]).set_index("_dt").sort_index()
+    if df.empty:
+        return pd.DataFrame()
+
+    close_col = next((c for c in ("CLOSE", "ADJ CLOSE", "PRICE") if c in df.columns), None)
+    label = (series_name or "UPLOADED").strip().upper() or "UPLOADED"
+
+    if close_col is not None:
+        prices = (
+            df[[close_col]]
+            .apply(pd.to_numeric, errors="coerce")
+            .rename(columns={close_col: label})
+        )
+    else:
+        ignored = {"DATE", "TIME", "DATETIME", "TIMESTAMP", "TICKVOL", "VOL", "SPREAD"}
+        asset_cols = [
+            (orig, norm)
+            for orig, norm in zip(raw_columns, normalized_columns)
+            if norm not in ignored
+        ]
+        if not asset_cols:
+            return pd.DataFrame()
+
+        prices = df[[norm for _, norm in asset_cols]].apply(pd.to_numeric, errors="coerce")
+        prices.columns = [orig for orig, _ in asset_cols]
+
+    prices = prices.dropna(how="all").ffill().dropna(how="all")
+    if prices.empty:
+        return pd.DataFrame()
+
+    if lookback_days > 0 and len(prices) > lookback_days:
+        prices = prices.tail(lookback_days)
+
+    return prices
 
 
 def normalize_weights(columns: list[str], raw_weights: dict[str, float]) -> np.ndarray:
-    """Mirror app.py weight resolution: clamp negatives, normalize to 1.0, fallback to equal."""
+    """Clamp negative weights to zero, normalize to sum to 1.0, or fall back to equal weights."""
     if not columns:
         return np.array([], dtype=float)
-    vec = np.array([max(0.0, float(raw_weights.get(col, 0.0))) for col in columns], dtype=float)
-    total = vec.sum()
+
+    weights = np.array(
+        [max(0.0, float(raw_weights.get(col, 0.0))) for col in columns],
+        dtype=float,
+    )
+    total = weights.sum()
     if total <= 0.0:
         return np.repeat(1.0 / len(columns), len(columns))
-    return vec / total
 
-
-def test_load_uploaded_price_csv_mt5_bracketed_headers():
-    csv_text = (
-        "<DATE>\t<TIME>\t<OPEN>\t<HIGH>\t<LOW>\t<CLOSE>\t<TICKVOL>\n"
-        "2026.01.02\t00:00:00\t29.10\t29.50\t28.90\t29.40\t1200\n"
-        "2026.01.03\t00:00:00\t29.40\t30.10\t29.30\t29.95\t1450\n"
-        "2026.01.04\t00:00:00\t29.95\t30.20\t29.80\t30.05\t1100\n"
-    )
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), series_name="XAGUSD", lookback_days=252)
-
-    assert list(df.columns) == ["XAGUSD"]
-    assert len(df) == 3
-    assert df.index.is_monotonic_increasing
-    assert np.isclose(df["XAGUSD"].iloc[-1], 30.05)
-
-
-def test_load_uploaded_price_csv_wide_multi_asset():
-    csv_text = (
-        "Date,EURUSD=X,GC=F,SPY\n"
-        "2026-01-05,1.0900,2650.0,590.0\n"
-        "2026-01-02,1.0850,2630.0,585.0\n"
-        "2026-01-03,1.0875,,588.0\n"
-    )
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), lookback_days=252)
-
-    assert list(df.columns) == ["EURUSD=X", "GC=F", "SPY"]
-    assert df.index.is_monotonic_increasing
-    assert np.isclose(df.loc[pd.Timestamp("2026-01-03"), "GC=F"], 2630.0)
-
-
-def test_load_uploaded_price_csv_lookback_truncation():
-    rows = ["Date,SPY"] + [f"2026-01-{day:02d},{100 + day}" for day in range(1, 11)]
-    csv_text = "\n".join(rows)
-
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), lookback_days=4)
-
-    assert len(df) == 4
-    assert np.isclose(df["SPY"].iloc[0], 107.0)
-    assert np.isclose(df["SPY"].iloc[-1], 110.0)
-
-
-def test_load_uploaded_price_csv_empty_and_malformed_inputs():
-    assert load_uploaded_price_csv(b"Date,Close\n").empty
-    assert load_uploaded_price_csv(b"OPEN,HIGH,LOW,CLOSE\n10,12,9,11\n").empty
-    assert load_uploaded_price_csv(b"not_a_date,foo\nbad,bar\n").empty
-
-
-def test_custom_weight_normalization_and_fallbacks():
-    cols = ["EURUSD=X", "GC=F", "SPY"]
-
-    w = normalize_weights(cols, {"EURUSD=X": 20, "GC=F": 30, "SPY": 50})
-    assert np.allclose(w, [0.2, 0.3, 0.5])
-    assert np.isclose(w.sum(), 1.0)
-
-    w_neg = normalize_weights(cols, {"EURUSD=X": -15, "GC=F": 25, "SPY": 75})
-    assert np.allclose(w_neg, [0.0, 0.25, 0.75])
-
-    w_zero = normalize_weights(cols, {"EURUSD=X": 0, "GC=F": 0, "SPY": 0})
-    assert np.allclose(w_zero, [1 / 3, 1 / 3, 1 / 3])
-
-    assert len(normalize_weights([], {})) == 0
+    return weights / total
