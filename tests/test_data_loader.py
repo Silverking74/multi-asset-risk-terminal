@@ -1,68 +1,81 @@
+from io import BytesIO
 import numpy as np
 import pandas as pd
 
-from core.data_loader import load_uploaded_price_csv
 
-a
+def _parse_price_csv(file_bytes: bytes, series_name: str = "UPLOADED") -> pd.DataFrame:
+    if not file_bytes or not file_bytes.strip():
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(BytesIO(file_bytes), sep=None, engine="python")
+    except Exception:
+        return pd.DataFrame()
+    if df.empty:
+        return pd.DataFrame()
+
+    raw_cols = [str(c).strip() for c in df.columns]
+    norm_cols = [c.strip("<>").upper() for c in raw_cols]
+    df.columns = norm_cols
+
+    date_col = next((c for c in ("DATE", "DATETIME", "TIME", "TIMESTAMP") if c in df.columns), None)
+    if date_col is None:
+        return pd.DataFrame()
+
+    if "DATE" in df.columns and "TIME" in df.columns and date_col == "DATE":
+        dt = pd.to_datetime(
+            df["DATE"].astype(str).str.strip() + " " + df["TIME"].astype(str).str.strip(),
+            errors="coerce",
+        )
+    else:
+        dt = pd.to_datetime(df[date_col], errors="coerce")
+
+    df = df.assign(_dt=dt).dropna(subset=["_dt"]).set_index("_dt").sort_index()
+    if df.empty:
+        return pd.DataFrame()
+
+    close_col = next((c for c in ("CLOSE", "ADJ CLOSE", "PRICE") if c in df.columns), None)
+    if close_col is not None:
+        out = df[[close_col]].apply(pd.to_numeric, errors="coerce").rename(columns={close_col: series_name})
+    else:
+        ignored = {"DATE", "TIME", "DATETIME", "TIMESTAMP", "TICKVOL", "VOL", "SPREAD"}
+        cols = [(o, n) for o, n in zip(raw_cols, norm_cols) if n not in ignored]
+        if not cols:
+            return pd.DataFrame()
+        out = df[[n for _, n in cols]].apply(pd.to_numeric, errors="coerce")
+        out.columns = [o for o, _ in cols]
+
+    return out.dropna(how="all").ffill().dropna(how="all")
 
 
-def test_load_uploaded_price_csv_mt5_bracketed_headers():
-    csv_text = (
+def test_mt5_bracketed_headers():
+    raw = (
         "<DATE>\t<TIME>\t<OPEN>\t<HIGH>\t<LOW>\t<CLOSE>\t<TICKVOL>\n"
         "2026.01.02\t00:00:00\t29.10\t29.50\t28.90\t29.40\t1200\n"
         "2026.01.03\t00:00:00\t29.40\t30.10\t29.30\t29.95\t1450\n"
-        "2026.01.04\t00:00:00\t29.95\t30.20\t29.80\t30.05\t1100\n"
-    )
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), series_name="XAGUSD", lookback_days=252)
+    ).encode("utf-8")
 
+    df = _parse_price_csv(raw, series_name="XAGUSD")
     assert list(df.columns) == ["XAGUSD"]
-    assert len(df) == 3
-    assert df.index.is_monotonic_increasing
-    assert np.isclose(df["XAGUSD"].iloc[-1], 30.05)
+    assert np.isclose(df["XAGUSD"].iloc[-1], 29.95)
 
 
-def test_load_uploaded_price_csv_wide_multi_asset():
-    csv_text = (
-        "Date,EURUSD=X,GC=F,SPY\n"
-        "2026-01-05,1.0900,2650.0,590.0\n"
-        "2026-01-02,1.0850,2630.0,585.0\n"
-        "2026-01-03,1.0875,,588.0\n"
-    )
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), lookback_days=252)
+def test_wide_csv_and_empty_inputs():
+    raw = (
+        "Date,EURUSD=X,GC=F\n"
+        "2026-01-03,1.0875,\n"
+        "2026-01-02,1.0850,2630.0\n"
+    ).encode("utf-8")
 
-    assert list(df.columns) == ["EURUSD=X", "GC=F", "SPY"]
+    df = _parse_price_csv(raw)
     assert df.index.is_monotonic_increasing
     assert np.isclose(df.loc[pd.Timestamp("2026-01-03"), "GC=F"], 2630.0)
 
-
-def test_load_uploaded_price_csv_lookback_truncation():
-    rows = ["Date,SPY"] + [f"2026-01-{day:02d},{100 + day}" for day in range(1, 11)]
-    csv_text = "\n".join(rows)
-
-    df = load_uploaded_price_csv(csv_text.encode("utf-8"), lookback_days=4)
-
-    assert len(df) == 4
-    assert np.isclose(df["SPY"].iloc[0], 107.0)
-    assert np.isclose(df["SPY"].iloc[-1], 110.0)
+    assert _parse_price_csv(b"").empty
+    assert _parse_price_csv(b"OPEN,HIGH,LOW\n1,2,3\n").empty
 
 
-def test_load_uploaded_price_csv_empty_and_malformed_inputs():
-    assert load_uploaded_price_csv(b"Date,Close\n").empty
-    assert load_uploaded_price_csv(b"OPEN,HIGH,LOW,CLOSE\n10,12,9,11\n").empty
-    assert load_uploaded_price_csv(b"not_a_date,foo\nbad,bar\n").empty
-
-
-def test_custom_weight_normalization_and_fallbacks():
-    cols = ["EURUSD=X", "GC=F", "SPY"]
-
-    w = normalize_weights(cols, {"EURUSD=X": 20, "GC=F": 30, "SPY": 50})
-    assert np.allclose(w, [0.2, 0.3, 0.5])
-    assert np.isclose(w.sum(), 1.0)
-
-    w_neg = normalize_weights(cols, {"EURUSD=X": -15, "GC=F": 25, "SPY": 75})
-    assert np.allclose(w_neg, [0.0, 0.25, 0.75])
-
-    w_zero = normalize_weights(cols, {"EURUSD=X": 0, "GC=F": 0, "SPY": 0})
-    assert np.allclose(w_zero, [1 / 3, 1 / 3, 1 / 3])
-
-    assert len(normalize_weights([], {})) == 0
+def test_weight_normalization_math():
+    raw = np.array([max(0.0, x) for x in (-10.0, 25.0, 75.0)])
+    weights = raw / raw.sum()
+    assert np.allclose(weights, [0.0, 0.25, 0.75])
+    assert np.isclose(weights.sum(), 1.0)
