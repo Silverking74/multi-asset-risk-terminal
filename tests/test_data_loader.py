@@ -3,11 +3,7 @@ import pandas as pd
 
 from core.data_loader import load_uploaded_price_csv
 
-
-def normalize_weights(columns: list[str], raw_weights: dict[str, float]) -> np.ndarray:
-    """Mirror app.py weight resola
-        return np.repeat(1.0 / len(columns), len(columns))
-    return vec / total
+a
 
 
 def test_load_uploaded_price_csv_mt5_bracketed_headers():
